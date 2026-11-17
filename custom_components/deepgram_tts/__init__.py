@@ -11,6 +11,7 @@ from datetime import timedelta
 from typing import TYPE_CHECKING
 
 from homeassistant.const import CONF_API_KEY, Platform
+from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 
 from .api import DeepgramTTSApiClient
@@ -40,7 +41,12 @@ async def async_setup_entry(
         session=async_get_clientsession(hass),
     )
     models_client = DeepgramModelsClient(async_get_clientsession(hass))
-    models_data = await models_client.fetch_models()
+    try:
+        models_data = await models_client.fetch_models()
+    except Exception as exc:  # noqa: BLE001 - any network error means "retry later"
+        # Home Assistant retries the setup automatically, e.g. after the
+        # internet connection comes back following a reboot.
+        raise ConfigEntryNotReady(f"Could not load Deepgram voices: {exc}") from exc
     client._models_cache = models_data.get("tts", [])
     hass.data.setdefault(DOMAIN, {})
     processor = DeepgramStreamProcessor(client)

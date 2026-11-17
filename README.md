@@ -1,5 +1,7 @@
 # Deepgram TTS - Home Assistant Custom Integration
 
+> Fork of [alceasan/ha-deepgram-tts](https://github.com/alceasan/ha-deepgram-tts) with true streaming (speech starts while the LLM is still answering), no `pydub` dependency and retry on startup. See [CHANGELOG.md](CHANGELOG.md) for details.
+
 ![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)
 
 Custom Home Assistant integration to use Deepgram as a text-to-speech (TTS) platform.
@@ -9,7 +11,7 @@ Custom Home Assistant integration to use Deepgram as a text-to-speech (TTS) plat
 ## Features
 
 - Synthesizes text to speech using Deepgram Aura-2 model: [https://deepgram.com/product/text-to-speech](https://deepgram.com/product/text-to-speech)
-- Supports the new TTS streaming model introduced in Home Assistant 2025.7, reducing wait times for long conversational responses.
+- Supports the TTS streaming model introduced in Home Assistant 2025.7: each sentence is synthesized as soon as the conversation agent has written it, so speech starts before the full answer exists.
 - Supports voice and language selection.
 - Compatible with the standard Home Assistant `tts.speak` service.
 - Allows per-service custom voice selection.
@@ -21,7 +23,7 @@ Custom Home Assistant integration to use Deepgram as a text-to-speech (TTS) plat
 
 ### Using HACS
 
-1. Add this repository (`alceasan/ha-deemgram-tts`) to HACS as a custom repository.
+1. Add this repository (`https://github.com/daydy16/ha-deepgram-tts`) to HACS as a custom repository (type: Integration).
 2. Install the `Deepgram TTS` integration.
 3. Restart Home Assistant.
 4. Go to Settings > Devices & Services > Add Integration and search for "Deepgram TTS".

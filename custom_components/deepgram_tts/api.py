@@ -122,6 +122,12 @@ class DeepgramTTSApiClient:
                     headers=headers,
                     params=params,
                 )
+                if response.status >= 400 and response.status not in (401, 403):
+                    # Keep Deepgram's error text (e.g. insufficient credits).
+                    detail = (await response.text())[:300]
+                    raise DeepgramTTSApiClientError(
+                        f"Deepgram returned HTTP {response.status}: {detail}"
+                    )
                 _verify_response_or_raise(response)
                 audio_bytes = await response.read()
                 return audio_bytes
@@ -135,6 +141,8 @@ class DeepgramTTSApiClient:
             raise DeepgramTTSApiClientCommunicationError(
                 msg,
             ) from exception
+        except DeepgramTTSApiClientError:
+            raise
         except Exception as exception:  # pylint: disable=broad-except
             msg = f"Something really wrong happened! - {exception}"
             raise DeepgramTTSApiClientError(

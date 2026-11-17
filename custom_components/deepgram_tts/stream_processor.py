@@ -1,206 +1,132 @@
+"""Sentence-wise streaming synthesis for Deepgram TTS.
+
+Text arrives from Home Assistant as a stream of LLM tokens. It is split into
+sentences while it streams in; every sentence is sent to Deepgram as soon as
+it is complete (a few in parallel), and the resulting MP3 fragments are
+yielded in order. The first sentence can therefore play while the language
+model is still writing the rest of the answer.
+"""
+
 from __future__ import annotations
 
 import asyncio
-import re
 import logging
-import io
-from typing import AsyncIterable, AsyncGenerator
+import re
+from collections.abc import AsyncGenerator, AsyncIterable
 
-try:
-    from pydub import AudioSegment
-except ImportError:
-    AudioSegment = None
+from sentence_stream import SentenceBoundaryDetector
 
 _LOGGER = logging.getLogger(__name__)
 
-# No trimming - preserve natural audio transitions for smoother streaming
-TRIM_MS_FROM_END = 0
-SYNTHESIS_DELAY_S = 0.15
-SENTENCE_SEPARATORS = "\n。.，,；;！!？?、"
+# How many sentences may be synthesized at the same time. Audio is still
+# yielded strictly in sentence order.
+MAX_PARALLEL_REQUESTS = 3
+
 
 def remove_incompatible_characters(text: str) -> str:
-    # Deepgram accepts UTF-8, but you can customize if needed
-    return text.replace('*', '')
+    """Drop markdown emphasis that would otherwise be read out."""
+    return text.replace("*", "")
+
+
+# A "sentence" ending like this is almost certainly not finished: an ordinal
+# or date ("am 3. Dezember", "the 2. item"), a single initial ("z. B.",
+# "J. Smith") or a common abbreviation. Splitting there makes the voice pause
+# and read the number as a cardinal, so such pieces are joined with the next.
+_MID_SENTENCE_END = re.compile(
+    r"(?:\d|\b\w|\b(?:bzw|ca|Nr|Dr|Prof|St|Str|usw|etc|ggf|evtl|inkl|vgl|bspw"
+    r"|Mio|Mrd|Std|Min|Sek|Jh|Mr|Mrs|Ms|vs|approx|No))\.$",
+    re.IGNORECASE,
+)
+
+
+def _ends_mid_sentence(text: str) -> bool:
+    return bool(_MID_SENTENCE_END.search(text))
+
+
+def strip_id3(mp3_bytes: bytes) -> bytes:
+    """Remove a leading ID3v2 tag so MP3 fragments can be concatenated."""
+    if len(mp3_bytes) < 10 or mp3_bytes[:3] != b"ID3":
+        return mp3_bytes
+    size_bytes = mp3_bytes[6:10]
+    # ID3v2 sizes are "syncsafe" integers: 7 bits per byte.
+    size = (
+        (size_bytes[0] << 21)
+        | (size_bytes[1] << 14)
+        | (size_bytes[2] << 7)
+        | size_bytes[3]
+    )
+    footer = 10 if mp3_bytes[5] & 0x10 else 0
+    return mp3_bytes[10 + size + footer :]
+
 
 class DeepgramStreamProcessor:
+    """Turn a text stream into a stream of MP3 audio."""
+
     def __init__(self, client: object) -> None:
         self._client = client
 
-    async def _preprocess_stream(self, text_stream: AsyncIterable[str]) -> AsyncIterable[str]:
-        """Clean text by removing incompatible characters and custom markers."""
+    async def _sentences(
+        self, text_stream: AsyncIterable[str]
+    ) -> AsyncGenerator[str]:
+        """Yield complete sentences as soon as they appear in the text stream."""
+        detector = SentenceBoundaryDetector()
+        held = ""
         async for chunk in text_stream:
-            cleaned = remove_incompatible_characters(chunk)
-            yield cleaned
-
-    def _find_sentence(self, buffer_text: str) -> tuple[str, str]:
-        """
-        Extract the first complete sentence from the buffer using a language-agnostic
-        approach for decimal points.
-        """
-        if not buffer_text:
-            return "", ""
-
-        DECIMAL_PLACEHOLDER = "##DEC##"
-        safe_text = re.sub(r'(\d)\.(\d)', fr'\1{DECIMAL_PLACEHOLDER}\2', buffer_text)
-
-        # Only split if the dot is not part of a list number (e.g., "1.", "2.", etc.)
-        match = re.search(r"(?<!\d)[.!?]", safe_text)
-        if match:
-            end_index = match.start() + 1
-            sentence_part = safe_text[:end_index]
-            rest_part = safe_text[end_index:]
-            final_sentence = sentence_part.replace(DECIMAL_PLACEHOLDER, '.')
-            final_rest = rest_part.replace(DECIMAL_PLACEHOLDER, '.')
-            return final_sentence.strip(), final_rest.strip()
-
-        max_chars = 200
-        if len(safe_text) > max_chars:
-            search_area = safe_text[:max_chars + 20]
-            last_space_index = search_area.rfind(" ")
-            if last_space_index > 0:
-                sentence_part = safe_text[:last_space_index]
-                rest_part = safe_text[last_space_index:]
-            else:
-                sentence_part = safe_text[:max_chars]
-                rest_part = safe_text[max_chars:]
-            final_sentence = sentence_part.replace(DECIMAL_PLACEHOLDER, '.')
-            final_rest = rest_part.replace(DECIMAL_PLACEHOLDER, '.')
-            return final_sentence.strip(), final_rest.strip()
-
-        return "", buffer_text
-
-    async def _sentence_generator(self, text_stream: AsyncIterable[str]) -> AsyncGenerator[str, None]:
-        """Yield complete, speakable sentences from a text stream using smart buffering."""
-        buffer = ""
-        generated_sentences = 0
-        count = 0
-        async for chunk in text_stream:
-            _LOGGER.debug("Streaming tts sentence: %s", chunk)
-            count += 1
-            min_len = 2 ** count * 10  # Exponential buffer growth for optimal streaming
-            buffer += chunk
-
-            # Try to find complete sentences first
-            while True:
-                sentence, rest = self._find_sentence(buffer)
-                if sentence:
-                    if re.search(r'\w', sentence):
-                        generated_sentences += 1
-                        yield sentence
-                    buffer = rest
-                else:
-                    break
-
-            # If buffer is long enough and ends with separator, yield it
-            msg = buffer.strip()
-            if len(msg) >= min_len:
-                # Check if buffer ends with a sentence separator
-                if msg and msg[-1] in SENTENCE_SEPARATORS:
-                    generated_sentences += 1
-                    yield msg
-                    buffer = ""
-
-        # Yield any remaining content in buffer
-        if msg := buffer.strip():
-            if re.search(r'\w', msg):
-                generated_sentences += 1
-                yield msg
-
-        if generated_sentences == 0:
-            _LOGGER.warning("No sentence was generated for synthesis from the received text.")
-
-    def _trim_end_of_audio(self, audio_data: bytes) -> bytes:
-        """
-        Use pydub to trim TRIM_MS_FROM_END ms from the end of each mp3 fragment.
-        Preserves audio quality while removing unnecessary silence.
-        """
-        if not AudioSegment:
-            return audio_data
-        try:
-            segment = AudioSegment.from_file(io.BytesIO(audio_data), format="mp3")
-            if len(segment) > TRIM_MS_FROM_END:
-                trimmed = segment[:-TRIM_MS_FROM_END]
-                out_buffer = io.BytesIO()
-                trimmed.export(out_buffer, format="mp3")
-                return out_buffer.getvalue()
-            else:
-                out_buffer = io.BytesIO()
-                segment.export(out_buffer, format="mp3")
-                return out_buffer.getvalue()
-        except Exception as e:
-            _LOGGER.warning("Could not trim end of audio, returning original. Error: %s", e)
-            return audio_data
-
-    def _strip_id3(self, mp3_bytes: bytes) -> bytes:
-        """Remove ID3v2 headers from an mp3 fragment (except the first one)."""
-        if mp3_bytes[:3] == b"ID3":
-            # ID3v2 header is 10 bytes + size
-            size = int.from_bytes(mp3_bytes[6:10], "big")
-            return mp3_bytes[10+size:]
-        return mp3_bytes
+            for sentence in detector.add_chunk(remove_incompatible_characters(chunk)):
+                if not (sentence := sentence.strip()):
+                    continue
+                held = f"{held} {sentence}" if held else sentence
+                if not _ends_mid_sentence(held):
+                    yield held
+                    held = ""
+        rest = (detector.finish() or "").strip()
+        if final := " ".join(part for part in (held, rest) if part):
+            yield final
 
     async def async_process_stream(
         self, text_stream: AsyncIterable[str], model: str
-    ) -> AsyncIterable[bytes]:
-        """
-        Process the text into sentences, synthesize each one, trim the end and buffer them.
-        Each fragment is yielded as a valid mp3 for streaming.
-        """
-        if not AudioSegment:
-            raise RuntimeError("pydub is not available to join mp3 fragments")
+    ) -> AsyncGenerator[bytes]:
+        """Synthesize each sentence and yield the audio in order.
 
-        output_queue = asyncio.Queue(maxsize=10)
-        processing_task = asyncio.create_task(
-            self._process_all_text(text_stream, output_queue, model)
-        )
+        Errors from Deepgram are raised instead of being skipped, so a failing
+        engine (e.g. no credits left) shows up as a pipeline error rather than
+        as silence.
+        """
+        semaphore = asyncio.Semaphore(MAX_PARALLEL_REQUESTS)
+        queue: asyncio.Queue[asyncio.Task[bytes] | None] = asyncio.Queue()
+        tasks: list[asyncio.Task[bytes]] = []
 
-        idx = 0
-        while True:
+        async def synthesize(sentence: str) -> bytes:
+            async with semaphore:
+                _LOGGER.debug("Synthesizing sentence: %s", sentence)
+                return await self._client.async_synthesize_speech(
+                    text=sentence, model=model, encoding="mp3"
+                )
+
+        async def produce() -> None:
             try:
-                chunk = await output_queue.get()
-                if chunk is None:
-                    break
-                try:
-                    segment = AudioSegment.from_file(io.BytesIO(chunk), format="mp3")
-                    out_buffer = io.BytesIO()
-                    await asyncio.to_thread(segment.export, out_buffer, format="mp3")
-                    mp3_bytes = out_buffer.getvalue()
-                    yield mp3_bytes
-                except Exception as e:
-                    _LOGGER.error("Error decoding mp3 chunk #%d: %s", idx, e)
-                output_queue.task_done()
-                idx += 1
-            except asyncio.CancelledError:
-                break
+                async for sentence in self._sentences(text_stream):
+                    task = asyncio.create_task(synthesize(sentence))
+                    tasks.append(task)
+                    await queue.put(task)
+            finally:
+                await queue.put(None)
 
-        if not processing_task.done():
-            processing_task.cancel()
-            await asyncio.sleep(0)
-
-    async def _process_all_text(
-        self, text_stream: AsyncIterable[str], output_queue: asyncio.Queue, model: str
-    ):
+        producer = asyncio.create_task(produce())
+        sentences_done = 0
         try:
-            sentences_generator = self._sentence_generator(self._preprocess_stream(text_stream))
-            async for sentence in sentences_generator:
-                await asyncio.sleep(SYNTHESIS_DELAY_S)
-                try:
-                    audio_bytes = await self._client.async_synthesize_speech(
-                        text=sentence,
-                        model=model,
-                        encoding="mp3",
-                    )
-                    if not audio_bytes:
-                        _LOGGER.error("Deepgram returned empty audio for sentence: '%s'", sentence)
-                        continue
-                    # Skip trimming when TRIM_MS_FROM_END is 0 for optimal performance
-                    if TRIM_MS_FROM_END > 0:
-                        trimmed_mp3 = await asyncio.to_thread(self._trim_end_of_audio, audio_bytes)
-                        if trimmed_mp3:
-                            await output_queue.put(trimmed_mp3)
-                    else:
-                        await output_queue.put(audio_bytes)
-                except Exception as e:
-                    _LOGGER.error("Error processing sentence '%s': %s", sentence[:30], e, exc_info=True)
+            while (task := await queue.get()) is not None:
+                audio = await task
+                if not audio:
+                    _LOGGER.warning("Deepgram returned empty audio for a sentence")
+                    continue
+                yield audio if sentences_done == 0 else strip_id3(audio)
+                sentences_done += 1
+            # Surface errors from reading the text stream.
+            await producer
+            if sentences_done == 0:
+                _LOGGER.warning("No speakable text received for synthesis")
         finally:
-            await output_queue.put(None)
+            for pending in (producer, *tasks):
+                if not pending.done():
+                    pending.cancel()

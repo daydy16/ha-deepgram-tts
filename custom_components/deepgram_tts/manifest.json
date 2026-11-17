@@ -2,14 +2,17 @@
   "domain": "deepgram_tts",
   "name": "Deepgram TTS",
   "codeowners": [
-    "@alceasan"
+    "@alceasan",
+    "@daydy16"
   ],
   "config_flow": true,
   "dependencies": [],
-  "documentation": "https://developers.deepgram.com/docs/text-to-speech",
+  "documentation": "https://github.com/daydy16/ha-deepgram-tts",
   "integration_type": "service",
   "iot_class": "cloud_push",
-  "issue_tracker": "https://github.com/alceasan/ha-deepgram-tts/issues",
-  "requirements": [],
-  "version": "1.0.2"
+  "issue_tracker": "https://github.com/daydy16/ha-deepgram-tts/issues",
+  "requirements": [
+    "sentence-stream>=1.1.0"
+  ],
+  "version": "1.1.0"
 }

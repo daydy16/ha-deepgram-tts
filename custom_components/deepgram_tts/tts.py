@@ -3,11 +3,8 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
 import re
-from typing import AsyncGenerator
-
-# (chunk_text eliminado, usar solo el chunking de stream_processor.py)
+from typing import Any
 
 from homeassistant.components.tts import (
     ATTR_VOICE,
@@ -24,7 +21,7 @@ from .api import DeepgramTTSApiClient
 from .const import DOMAIN
 from .stream_processor import DeepgramStreamProcessor
 
-from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
+from homeassistant.exceptions import HomeAssistantError
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -91,17 +88,34 @@ class DeepgramTtsEntity(TextToSpeechEntity):
             ATTR_VOICE: voice
         }
 
+    def _configured_voice(self) -> str | None:
+        """Voice chosen in the integration options (or initial setup)."""
+        voice = self._config_entry.options.get(
+            "voice", self._config_entry.data.get("voice")
+        )
+        return voice.strip() if voice and voice.strip() else None
+
+    def _resolve_voice(self, options: dict[str, Any] | None, language: str | None) -> str:
+        """Pick the voice: explicit option > configured voice > first voice for the language."""
+        if options and (voice := options.get(ATTR_VOICE)) and str(voice).strip():
+            return str(voice).strip()
+        if voice := self._configured_voice():
+            return voice
+        if language and (voices := self.async_get_supported_voices(language)):
+            return voices[0].voice_id
+        return "aura-2-thalia-en"
+
     @callback
     def async_get_supported_voices(self, language: str) -> list[Voice] | None:
         """Return a list of supported voices for a language base."""
         models = getattr(self._client, "_models_cache", [])
-        voices = []
-        _LOGGER.debug(f"async_get_supported_voices: received language={language}")
-        for model in models:
-            if any(lang.split("_")[0] == language for lang in model.get("languages", [])):
-                voices.append(Voice(model["canonical_name"], model["name"]))
-        _LOGGER.debug(f"async_get_supported_voices: returning {len(voices)} voices for {language}: {[v.name for v in voices]}")
-        return voices if voices else None
+        base = _base_language(language)
+        voices = [
+            Voice(model["canonical_name"], model["name"])
+            for model in models
+            if any(_base_language(lang) == base for lang in model.get("languages", []))
+        ]
+        return voices or None
 
     async def async_get_tts_audio(
         self,
@@ -109,66 +123,30 @@ class DeepgramTtsEntity(TextToSpeechEntity):
         language: str,
         options: dict[str, Any] | None = None,
     ) -> tuple[str, bytes] | None:
-        """Load TTS from Deepgram."""
-        # Usar la voz e idioma configurados si no se pasan opciones
-        voice = (
-            options.get(ATTR_VOICE)
-            if options and ATTR_VOICE in options
-            else self._config_entry.options.get("voice", self._config_entry.data.get("voice", "aura-2-thalia-en"))
-        )
-        # Ensure voice is not empty
-        if not voice or voice.strip() == "":
-            voice = "aura-2-thalia-en"
-        language_opt = (
-            options.get("language")
-            if options and "language" in options
-            else self._config_entry.options.get("language", self._config_entry.data.get("language", "en"))
-        )
-        # If voice is not set, try to find a voice matching the language
-        if not voice and language_opt:
-            for model in self._processor._client._models_cache or []:
-                if language_opt in model.get("languages", []):
-                    voice = model.get("canonical_name")
-                    break
-        if not voice:
-            raise ServiceValidationError("No valid voice found for the requested language or configuration.")
-
+        """Load TTS from Deepgram in one request (used for non-streaming calls)."""
+        voice = self._resolve_voice(options, language)
         try:
             audio_bytes = await self._client.async_synthesize_speech(
                 text=message,
                 model=voice,
             )
-            return "mp3", audio_bytes
         except Exception as exc:
             _LOGGER.error("Error in Deepgram TTS synthesis: %s", exc)
-            raise HomeAssistantError(f"Failed to synthesize speech with Deepgram: {exc}") from exc
+            raise HomeAssistantError(
+                f"Failed to synthesize speech with Deepgram: {exc}"
+            ) from exc
+        return "mp3", audio_bytes
 
     async def async_stream_tts_audio(self, request: TTSAudioRequest) -> TTSAudioResponse:
-        """Stream TTS audio for a message."""
-        # Use the same voice selection logic as non-streaming TTS
-        _LOGGER.debug(f"Streaming TTS request options: {request.options}")
-        _LOGGER.debug(f"Config entry options: {self._config_entry.options}")
-        _LOGGER.debug(f"Config entry data: {self._config_entry.data}")
-
-        voice = (
-            request.options.get(ATTR_VOICE)
-            if request.options and ATTR_VOICE in request.options
-            else self._config_entry.options.get("voice", self._config_entry.data.get("voice", "aura-2-thalia-en"))
+        """Stream TTS audio while the message text is still arriving."""
+        voice = self._resolve_voice(request.options, request.language)
+        _LOGGER.debug("Streaming TTS with voice %s", voice)
+        audio_generator = self._processor.async_process_stream(
+            request.message_gen, model=voice
         )
-        _LOGGER.debug(f"Selected voice for streaming: {voice}")
-
-        # Ensure voice is not empty
-        if not voice or voice.strip() == "":
-            voice = "aura-2-thalia-en"
-            _LOGGER.debug(f"Voice was empty, using default: {voice}")
-
-        async def message_gen() -> AsyncGenerator[str, None]:
-            texto = ""
-            if hasattr(request, "message_gen") and request.message_gen is not None:
-                async for chunk in request.message_gen:
-                    texto += chunk
-            _LOGGER.debug("Text reconstructed from request.message_gen: '%s' (length=%d)", texto, len(texto))
-            yield texto
-
-        audio_generator = self._processor.async_process_stream(message_gen(), model=voice)
         return TTSAudioResponse(extension="mp3", data_gen=audio_generator)
+
+
+def _base_language(language: str) -> str:
+    """'de-DE' / 'de_DE' / 'de' -> 'de'."""
+    return re.split(r"[-_]", language, maxsplit=1)[0].lower()
