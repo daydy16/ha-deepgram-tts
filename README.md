@@ -1,5 +1,9 @@
 # Deepgram TTS - Home Assistant Custom Integration
 
+> [!WARNING]
+> **Archived (December 2026) — no longer maintained.**
+> I used this fork for Deepgram TTS in my Home Assistant voice setup. I have since moved to a fully local text-to-speech engine running on my own hardware, so I no longer need a cloud TTS. If you want Deepgram TTS, use the upstream repo [alceasan/ha-deepgram-tts](https://github.com/alceasan/ha-deepgram-tts).
+
 > Fork of [alceasan/ha-deepgram-tts](https://github.com/alceasan/ha-deepgram-tts) with true streaming (speech starts while the LLM is still answering), no `pydub` dependency and retry on startup. See [CHANGELOG.md](CHANGELOG.md) for details.
 
 ![hacs_badge](https://img.shields.io/badge/HACS-Custom-orange.svg)
